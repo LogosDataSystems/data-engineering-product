@@ -40,6 +40,32 @@ MONITOR Post-deployment: monitor_rule_performance() recomputes the same
         drifts - declining too many good applicants, approving too much
         fraud, or a deny rule decaying below its tier floor.
 
+INPUTS REQUIRED
+---------------
+  1. HISTORICAL DATA - account-opening applications with applicant,
+     device, identity, velocity and bureau features (one source dict).
+  2. FRAUD LABEL - the binary target column (1 = confirmed fraud,
+     0 = good), an explicit required argument; labels assumed mature.
+  3. TRAINING + OOT SEGMENTATION BY TIMEFRAME - either two sources
+     (training / OOT) or ONE historical source segmented by explicit
+     timeframe boundaries (train_start, train_end, oot_start, oot_end)
+     on the application timestamp. The OOT timeframe must start after
+     the training timeframe ends; this is asserted in code.
+
+OUTPUT EXPECTED
+---------------
+  1. The RULE SET - rule ID, human-readable condition, tier
+     (DENY / REVIEW / APPROVE by precedence) and rationale.
+  2. PER-RULE PERFORMANCE on training AND OOT - fraud capture rate,
+     fraud rate, false positive rate, precision, lift, incremental
+     capture, and each rule's contribution to the overall decline rate
+     and in-review rate.
+  3. OVERALL STRATEGY PERFORMANCE on training AND OOT - approval rate,
+     decline rate, in-review rate, fraud capture, FPR, residual fraud
+     inside approvals, confusion matrix / F1 / MCC, degradation flags.
+  4. ANALYSIS REPORT (Markdown) for MODEL RISK TRACKING and ANALYTICS
+     LEADERS - executive summary up top, full technical detail below.
+
 Run: spark-submit account_opening_rule_set.py
 Demo (synthetic account-opening data, train + OOT windows):
      DEMO_MODE=1 spark-submit account_opening_rule_set.py
@@ -72,6 +98,17 @@ CONFIG = {
     "oot_source": json.loads(os.environ.get(
         "AO_OOT_SOURCE_JSON",
         '{"type": "hive", "table": "risk.account_applications_oot"}')),
+    # --- Alternative input: ONE historical source segmented by timeframe.
+    # Set AO_HISTORICAL_SOURCE_JSON to use it; the timeframe boundaries
+    # below then decide what is training and what is OOT. Windows are
+    # [start, end) - start inclusive, end exclusive - so adjacent
+    # windows (train_end == oot_start) share no application.
+    "historical_source": json.loads(os.environ.get(
+        "AO_HISTORICAL_SOURCE_JSON", "null")),
+    "train_start": os.environ.get("AO_TRAIN_START", "2025-01-01"),
+    "train_end": os.environ.get("AO_TRAIN_END", "2025-07-01"),
+    "oot_start": os.environ.get("AO_OOT_START", "2025-07-01"),
+    "oot_end": os.environ.get("AO_OOT_END", "2025-10-01"),
     # --- Inputs: target, timestamp, features ---
     "target_column": os.environ.get("AO_TARGET", "is_fraud"),
     "application_date_column": os.environ.get("AO_DATE_COLUMN",
@@ -191,6 +228,53 @@ def check_time_split(train_df: DataFrame, oot_df: DataFrame,
     return windows
 
 
+def validate_timeframes(train_start: str, train_end: str,
+                        oot_start: str, oot_end: str) -> None:
+    """PURE: validate explicit timeframe boundaries for segmentation.
+
+    Windows are [start, end) - start inclusive, end exclusive - so the
+    ordering rule is: train_start < train_end <= oot_start < oot_end.
+    Adjacent windows (train_end == oot_start) are valid and share no
+    application; any overlap or inversion raises ValueError. Accepts
+    ISO date/datetime strings (or date objects) - anything orderable
+    after string conversion works because ISO sorts chronologically.
+    """
+    ts, te, os_, oe = (str(train_start), str(train_end),
+                       str(oot_start), str(oot_end))
+    if not ts < te:
+        raise ValueError(f"training timeframe inverted: {ts} .. {te}")
+    if not os_ < oe:
+        raise ValueError(f"OOT timeframe inverted: {os_} .. {oe}")
+    if te > os_:
+        raise ValueError(
+            f"timeframes overlap or are out of order: training ends "
+            f"{te} (exclusive) but OOT starts {os_} - the OOT timeframe "
+            "must start at or after the training timeframe ends")
+
+
+def segment_train_oot(df: DataFrame, application_date_column: str,
+                      train_start: str, train_end: str,
+                      oot_start: str, oot_end: str
+                      ) -> Tuple[DataFrame, DataFrame]:
+    """STEP 1 (single-source path): segment ONE historical dataset into
+    training and OOT DataFrames by explicit timeframe boundaries.
+
+    Boundaries are validated first (validate_timeframes), each window
+    is [start, end) on the application timestamp, and the observed
+    min/max dates of the segmented frames are then re-validated with
+    check_time_split by the caller - so the split is proven twice: on
+    the declared boundaries and on the data itself.
+    """
+    validate_timeframes(train_start, train_end, oot_start, oot_end)
+    d = col(application_date_column)
+    train = df.filter((d >= F.lit(train_start)) & (d < F.lit(train_end)))
+    oot = df.filter((d >= F.lit(oot_start)) & (d < F.lit(oot_end)))
+    print(f"[STEP 1] segmented by timeframe: train [{train_start}, "
+          f"{train_end}) = {train.count()} rows; OOT [{oot_start}, "
+          f"{oot_end}) = {oot.count()} rows")
+    return train, oot
+
+
 # ===========================================================================
 # DEMO DATA (used only when DEMO_MODE=1 - makes the module self-running)
 # ===========================================================================
@@ -242,6 +326,16 @@ def make_demo_datasets(spark: SparkSession,
     train = _demo_window(spark, 60_000, "2025-01-01", 181, seed)
     oot = _demo_window(spark, 30_000, "2025-07-01", 92, seed + 1000)
     return train, oot
+
+
+def make_demo_history(spark: SparkSession, seed: int = 42) -> DataFrame:
+    """Demo SINGLE historical dataset (Jan-Sep 2025, one frame).
+
+    Used to demonstrate the timeframe-segmentation input path: main()
+    cuts this one frame into training [2025-01-01, 2025-07-01) and OOT
+    [2025-07-01, 2025-10-01) with segment_train_oot().
+    """
+    return _demo_window(spark, 90_000, "2025-01-01", 273, seed)
 
 
 # ===========================================================================
@@ -614,11 +708,19 @@ def compute_decision_metrics(hits: pd.DataFrame,
                                   -r["precision"]))
     covered_fraud = pd.Series(False, index=hits.index)
     covered_good = pd.Series(False, index=hits.index)
+    covered_any = pd.Series(False, index=hits.index)
     per_rule = []
     for r in order:
         h = hit_cols[r["rule_id"]]
         fraud_hit = h & (hits["target"] == 1)
         good_hit = h & (hits["target"] == 0)
+        # Applications whose FINAL decision this rule is responsible
+        # for: hit by this rule and by no earlier rule in decision
+        # order. Summed over a tier, these shares reproduce the
+        # strategy's decline rate (DENY rules) and in-review rate
+        # (REVIEW rules) exactly.
+        incremental_hits = int((h & ~covered_any).sum())
+        decision_contribution = incremental_hits / total if total else 0.0
         per_rule.append({
             "rule_id": r["rule_id"], "condition": r["condition"],
             "tier": r["tier"],
@@ -635,9 +737,14 @@ def compute_decision_metrics(hits: pd.DataFrame,
                 int((fraud_hit & ~covered_fraud).sum()) / total_fraud
                 if total_fraud else 0.0),
             "incremental_good_hit": int((good_hit & ~covered_good).sum()),
+            "decline_contribution": (decision_contribution
+                                     if r["tier"] == "DENY" else 0.0),
+            "review_contribution": (decision_contribution
+                                    if r["tier"] == "REVIEW" else 0.0),
         })
         covered_fraud |= fraud_hit
         covered_good |= good_hit
+        covered_any |= h
 
     # --- overall strategy metrics ---
     fraud = hits["target"] == 1
@@ -742,6 +849,7 @@ def build_model_risk_report(
     oot_metrics: Dict[str, Any], benchmark: Dict[str, float],
     degradation_flags: List[str], segments: List[Dict[str, Any]],
     deny_fraud_rate: float, review_fraud_rate: float, max_fpr: float,
+    timeframes: Optional[Dict[str, str]] = None,
 ) -> str:
     """PURE: assemble the model-risk analysis report as Markdown.
 
@@ -753,8 +861,25 @@ def build_model_risk_report(
     formats them, it never invents them.
     """
     ts, os_ = train_metrics["strategy"], oot_metrics["strategy"]
+    n_deny = sum(1 for r in rules if r.get("tier") == "DENY")
+    n_review = sum(1 for r in rules if r.get("tier") == "REVIEW")
     lines = [
         "# Model Risk Analysis Report — Account Opening Fraud Rule Set",
+        "",
+        "## Executive summary (for analytics leaders)",
+        f"On out-of-time data ({windows['oot_start']} to "
+        f"{windows['oot_end']}), the rule set **approves "
+        f"{_pct(os_['approval_rate'])}** of account-opening applications "
+        f"outright, **declines {_pct(os_['decline_rate'])}** and routes "
+        f"**{_pct(os_['review_rate'])} to review**, while capturing "
+        f"**{_pct(os_['fraud_capture_rate'])} of all fraud**. The "
+        f"trade-off: {_pct(os_['decline_fpr'])} of good applicants are "
+        f"declined, and residual fraud inside approvals runs at "
+        f"{_pct(os_['approved_fraud_rate'])}. The strategy uses "
+        f"{n_deny} deny rules and {n_review} review rules. "
+        + ("⚠️ Degradation flags were raised on OOT — see Section 5."
+           if degradation_flags else
+           "No rule degraded materially on OOT."),
         "",
         "## 1. Objective and scope",
         "Rule-based fraud decisioning for account originations (account "
@@ -767,6 +892,10 @@ def build_model_risk_report(
         "## 2. Data and time windows",
         f"- Training window: {windows['train_start']} to {windows['train_end']}",
         f"- Out-of-time (OOT) window: {windows['oot_start']} to {windows['oot_end']}",
+        *([f"- Inputs were segmented from a single historical dataset "
+           f"by timeframe: training [{timeframes['train_start']}, "
+           f"{timeframes['train_end']}), OOT [{timeframes['oot_start']}, "
+           f"{timeframes['oot_end']})."] if timeframes else []),
         "- The OOT window starts strictly after the training window ends "
         "(asserted in code); rules were developed on training data only "
         "and validated untouched on OOT.",
@@ -785,8 +914,8 @@ def build_model_risk_report(
         "## 4. Final rule set and decision tiers",
         f"Tier thresholds (rule fraud rate): DENY ≥ {_pct(deny_fraud_rate)}, "
         f"REVIEW ≥ {_pct(review_fraud_rate)}, below → not deployed.",
-        "| Rule | Condition | Tier | Train fraud rate | Train capture | OOT fraud rate | OOT capture |",
-        "|---|---|---|---|---|---|---|",
+        "| Rule | Condition | Tier | Train fraud rate | Train capture | Train FPR | Decline contrib. | Review contrib. | OOT fraud rate | OOT capture |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     train_by_id = {r["rule_id"]: r for r in train_metrics["per_rule"]}
     oot_by_id = {r["rule_id"]: r for r in oot_metrics["per_rule"]}
@@ -797,6 +926,9 @@ def build_model_risk_report(
             f"| {r['rule_id']} | `{r['condition']}` | {r.get('tier', 'NONE')} "
             f"| {_pct(tr.get('fraud_rate', 0))} "
             f"| {_pct(tr.get('fraud_capture_rate', 0))} "
+            f"| {_pct(tr.get('fpr', 0))} "
+            f"| {_pct(tr.get('decline_contribution', 0))} "
+            f"| {_pct(tr.get('review_contribution', 0))} "
             f"| {_pct(oo.get('fraud_rate', 0))} "
             f"| {_pct(oo.get('fraud_capture_rate', 0))} |")
     lines += [
@@ -1040,7 +1172,9 @@ def _print_strategy(metrics: Dict[str, Any], label: str) -> None:
         print(f"        hits {r['hits']} | fraud rate {_pct(r['fraud_rate'])} "
               f"| capture {_pct(r['fraud_capture_rate'])} "
               f"(incremental {_pct(r['incremental_capture'])}) "
-              f"| FPR {_pct(r['fpr'])}")
+              f"| FPR {_pct(r['fpr'])} "
+              f"| decline contrib {_pct(r['decline_contribution'])} "
+              f"| review contrib {_pct(r['review_contribution'])}")
     print("===============================================================")
 
 
@@ -1049,9 +1183,29 @@ def main() -> None:
     spark = get_spark()
     cfg = CONFIG
 
+    timeframes = None
     if os.environ.get("DEMO_MODE") == "1":
-        print("[main] DEMO_MODE - synthetic account-opening data")
-        train_df, oot_df = make_demo_datasets(spark, cfg["seed"])
+        # Demo exercises the single-source path: one historical frame,
+        # segmented into training / OOT purely by timeframe.
+        print("[main] DEMO_MODE - synthetic historical data, segmented "
+              "by timeframe")
+        history = make_demo_history(spark, cfg["seed"])
+        train_df, oot_df = segment_train_oot(
+            history, cfg["application_date_column"], cfg["train_start"],
+            cfg["train_end"], cfg["oot_start"], cfg["oot_end"])
+        timeframes = {"train_start": cfg["train_start"],
+                      "train_end": cfg["train_end"],
+                      "oot_start": cfg["oot_start"],
+                      "oot_end": cfg["oot_end"]}
+    elif cfg["historical_source"]:
+        history = read_source(spark, cfg["historical_source"], "historical")
+        train_df, oot_df = segment_train_oot(
+            history, cfg["application_date_column"], cfg["train_start"],
+            cfg["train_end"], cfg["oot_start"], cfg["oot_end"])
+        timeframes = {"train_start": cfg["train_start"],
+                      "train_end": cfg["train_end"],
+                      "oot_start": cfg["oot_start"],
+                      "oot_end": cfg["oot_end"]}
     else:
         train_df = read_source(spark, cfg["training_source"], "training")
         oot_df = read_source(spark, cfg["oot_source"], "OOT")
@@ -1081,7 +1235,7 @@ def main() -> None:
         result["train_metrics"], result["oot_metrics"],
         result["benchmark"], result["degradation_flags"],
         result["segments"], cfg["deny_fraud_rate"],
-        cfg["review_fraud_rate"], cfg["max_fpr"])
+        cfg["review_fraud_rate"], cfg["max_fpr"], timeframes=timeframes)
     with open(cfg["report_path"], "w") as fh:
         fh.write(report)
     print(f"\n[STEP 4] model risk report written to {cfg['report_path']}")
