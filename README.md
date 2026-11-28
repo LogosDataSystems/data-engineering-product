@@ -5,17 +5,18 @@ Data Engineering, Business Intelligence, Cloud Data Modernization, and
 Artificial Intelligence. *We empower businesses to transform complex data
 into intelligent, actionable insights.*
 
-This repository is our open-source delivery library: **13 production-style
-modules** across three series — cloud data migration, fraud & risk
-analytics, and a complete model monitoring program — plus **2 Power BI
-dashboard specifications** that turn the monitoring outputs into
-leadership-ready reporting.
+This repository is our open-source delivery library: **14 production-style
+modules** across four series — cloud data migration, a JSON-to-Silver data
+integration engine, fraud & risk analytics, and a complete model monitoring
+program — plus **2 Power BI dashboard specifications** that turn the
+monitoring outputs into leadership-ready reporting.
 
 ## What's inside
 
 | Series | Folder | Modules |
 |---|---|---|
 | Data Migration | `data_migration/` | Hive → Azure migration (full reload) |
+| Data Integration | `DataEngineer/jsonmodule/` | Metadata-driven JSON → Silver Delta engine (parse, schema policies, DQ, quarantine, idempotent merge) |
 | Fraud & Risk Analytics | `Data&Analytics/` | Rule set development; account-opening rule set (development + enhancement); fraud trend monitoring |
 | Model Monitoring | `Model_Monitoring/` | PSI, ROC AUC, distribution charts, score stability (CSI), calibration, data quality, segment monitoring, program reporting |
 
@@ -36,6 +37,7 @@ leadership-ready reporting.
 | 11 | `Model_Monitoring/data_quality_monitoring.py` | **Data Quality Monitoring.** Per-feature missing-rate delta, out-of-range values, and new categories — production vs baseline. |
 | 12 | `Model_Monitoring/segment_monitoring.py` | **Segment Monitoring.** Per-segment AUC / PR AUC, bad-rate ratio, and decision mix vs baseline; thin segments report NOT_JUDGED. |
 | 13 | `Model_Monitoring/monitoring_report.py` | **Monitoring Program Report.** Builds the program-level report over the other activities' results — executive summary, status table, attribution guidance, and an overall posture recommendation (CONTINUE / WATCH / FIX DATA FIRST / RETRAIN) — plus the 12-item inputs checklist (`list_inputs()`). Companion spec: `power_bi_dashboard_spec.md`. |
+| 14 | `DataEngineer/jsonmodule/json_to_silver_engine.py` | **JSON-to-Silver Engine.** The processing core of the Logos Data Systems JSON-to-Silver platform: file manifest with checksum identity + state machine, parsing for every JSON form (object, array, NDJSON, multiline; malformed captured with locators), schema inference + drift classification with STRICT / RESCUE / EVOLVE policies, flattening and safe array handling (child tables; two arrays are never exploded together), field mappings with recorded cast failures, record-level DQ rules, deterministic deduplication, and FULL_REFRESH / APPEND / INCREMENTAL_MERGE publication cores. Idempotent by design — replaying a published file changes nothing. Thin Spark/Delta wrappers included for Databricks. |
 
 ## Design principles
 
