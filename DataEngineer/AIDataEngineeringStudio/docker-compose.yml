@@ -1,0 +1,24 @@
+# Local development stack: API + PostgreSQL. Not a production deployment.
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql+psycopg2://studio:change-me-local-only@postgres:5432/studio
+      STUDIO_ENV: local
+      STUDIO_API_KEYS: dev-admin-key:admin,dev-engineer-key:engineer,dev-viewer-key:viewer
+    depends_on:
+      - postgres
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: studio
+      POSTGRES_USER: studio
+      POSTGRES_PASSWORD: change-me-local-only
+    ports:
+      - "5432:5432"
+    volumes:
+      - studio_pgdata:/var/lib/postgresql/data
+volumes:
+  studio_pgdata:

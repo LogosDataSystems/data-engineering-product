@@ -1,0 +1,18 @@
+fastapi>=0.110
+uvicorn[standard]>=0.29
+pydantic>=2.6
+sqlalchemy>=2.0
+pyyaml>=6.0
+python-multipart>=0.0.9
+# Optional drivers — install only the connectors you actually use.
+# The app runs without them and reports driver_not_installed honestly.
+# psycopg2-binary   # PostgreSQL
+# pyodbc            # SQL Server (also needs Microsoft ODBC driver)
+# oracledb          # Oracle
+# snowflake-connector-python
+# google-cloud-bigquery
+# boto3             # S3 + AWS Secrets Manager
+# azure-storage-file-datalake  # ADLS Gen2
+# azure-identity azure-keyvault-secrets  # Key Vault secret references
+# confluent-kafka   # Kafka
+# pyarrow           # Parquet file adapter
